@@ -25,6 +25,11 @@ const (
 	BlockThinking   BlockType = "thinking"
 	BlockToolUse    BlockType = "tool_use"
 	BlockToolResult BlockType = "tool_result"
+	// BlockImage carries a single still image. Canonical history stores only
+	// the reference metadata (ImageBlock.Ref etc.); pixels live in the
+	// in-memory request copy (ImageBlock.Data, json:"-") and never reach
+	// transcripts or JSON snapshots.
+	BlockImage BlockType = "image"
 	// BlockRedactedThinking is Anthropic's encrypted thinking block. Its opaque
 	// Data must be replayed verbatim, like a thinking block's signature.
 	BlockRedactedThinking BlockType = "redacted_thinking"
@@ -67,10 +72,11 @@ type ContentBlock struct {
 	// Gemini can be resumed, summarized or sub-agented with a DIFFERENT provider
 	// configured. Two consequences, handled in opposite ways:
 	//
-	//   - Anthropic: ContentBlock is marshaled straight into anthropicReq, so a
-	//     populated field would become an unknown key inside a tool_use block
-	//     and draw "Extra inputs are not permitted". filterThinkingBlocks
-	//     clears it on the way out; this field must never reach that wire.
+	//   - Anthropic: the request is converted to explicit wire blocks
+	//     (toAnthropicBlocks) that do not define thought_signature, so the
+	//     field cannot become an unknown key inside a tool_use block (which
+	//     Anthropic answers with "Extra inputs are not permitted").
+	//     filterThinkingBlocks also clears it defensively on the way out.
 	//   - Other OpenAI-compatible gateways: toOpenAIMessages replays it
 	//     unconditionally, because the alternative — sniffing the base URL for
 	//     Google's host — silently drops the signature for anyone reaching
@@ -85,6 +91,11 @@ type ContentBlock struct {
 	ToolUseID string         `json:"tool_use_id,omitempty"`
 	Content   []ContentBlock `json:"content,omitempty"`
 	IsError   bool           `json:"is_error,omitempty"`
+
+	// Image: one still image, present when Type == BlockImage. The struct's
+	// JSON form is reference-only (see ImageBlock); the host hydrates Data
+	// into a request copy right before the provider serializes it.
+	Image *ImageBlock `json:"image,omitempty"`
 }
 
 // MarshalJSON keeps the "thinking" key on thinking blocks even when it is

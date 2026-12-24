@@ -41,8 +41,12 @@ type Config struct {
 	// ToolOutputDir, MaxToolOutputChars and UntrustedOutputBoundary are passed
 	// to the subagent's loop unchanged (see harness.QueryInput), so its tool
 	// output is spilled, capped and framed the same way as the parent's.
-	ToolOutputDir           string
-	MaxToolOutputChars      int
+	ToolOutputDir      string
+	MaxToolOutputChars int
+	// ImageMaterializer is passed to the subagent's loop unchanged (see
+	// harness.QueryInput), so tool-returned images are registered by the same
+	// host policy as the parent's.
+	ImageMaterializer       harness.ImageMaterializer
 	UntrustedOutputBoundary bool
 }
 
@@ -137,6 +141,7 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		AgentID:                 agentType,
 		ToolOutputDir:           cfg.ToolOutputDir,
 		MaxToolOutputChars:      cfg.MaxToolOutputChars,
+		ImageMaterializer:       cfg.ImageMaterializer,
 		UntrustedOutputBoundary: cfg.UntrustedOutputBoundary,
 		PermissionMode:          def.PermissionMode,
 		CanUseTool:              cfg.CanUseTool,

@@ -83,13 +83,7 @@ func Errorf(s string) Result {
 
 // Flatten concatenates the text of a result's content blocks.
 func (r Result) Flatten() string {
-	var s string
-	for _, b := range r.Content {
-		if b.Type == llm.BlockText {
-			s += b.Text
-		}
-	}
-	return s
+	return llm.ProjectBlocksText(r.Content)
 }
 
 // CoreTool is a capability the agent can invoke (FR-04.1).

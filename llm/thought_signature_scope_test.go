@@ -29,7 +29,11 @@ func TestAnthropicRequestDropsThoughtSignature(t *testing.T) {
 
 	// Belt and braces: the field must be absent from the marshaled body, since
 	// that is what Anthropic actually parses.
-	body, err := json.Marshal(anthropicReq{Messages: mergeAdjacentSameRole(out)})
+	wire, err := toAnthropicMessages(mergeAdjacentSameRole(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(anthropicReq{Messages: wire})
 	if err != nil {
 		t.Fatal(err)
 	}

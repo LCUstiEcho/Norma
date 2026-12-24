@@ -48,11 +48,19 @@ type orReasoning struct {
 type orInputItem struct {
 	Type      string `json:"type,omitempty"`
 	Role      string `json:"role,omitempty"`
-	Content   string `json:"content,omitempty"`
+	Content   any    `json:"content,omitempty"`
 	CallID    string `json:"call_id,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	Output    string `json:"output,omitempty"`
+}
+
+// orContentPart is one element of a Responses input-message content array.
+// Text-only messages keep the plain string form.
+type orContentPart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 type orTool struct {
@@ -63,11 +71,15 @@ type orTool struct {
 }
 
 func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
+	input, err := toResponsesInputE(req.Messages)
+	if err != nil {
+		return nil, err
+	}
 	body := orReq{
 		PromptCacheKey:  req.PromptCacheKey,
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
-		Input:           toResponsesInput(req.Messages),
+		Input:           input,
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
 		Stream:          stream,
@@ -90,24 +102,92 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 // tool_result becomes a function_call_output. Thinking blocks are dropped on
 // replay (mirrors the Chat Completions adapter's default and avoids echoing
 // provider-specific reasoning state the Responses API manages itself).
+//
+// It is kept for callers that never carry images; buildBody uses the
+// error-returning form so a missing image payload fails loudly.
 func toResponsesInput(msgs []Message) []orInputItem {
+	out, _ := toResponsesInputE(msgs)
+	return out
+}
+
+// responsesParts accumulates one input message's ordered text/image parts,
+// coalescing adjacent text into a single input_text part.
+type responsesParts struct {
+	parts []orContentPart
+}
+
+func (p *responsesParts) addText(s string) {
+	if s == "" {
+		return
+	}
+	if n := len(p.parts); n > 0 && p.parts[n-1].Type == "input_text" {
+		p.parts[n-1].Text += s
+		return
+	}
+	p.parts = append(p.parts, orContentPart{Type: "input_text", Text: s})
+}
+
+func (p *responsesParts) addImage(url string) {
+	p.parts = append(p.parts, orContentPart{Type: "input_image", ImageURL: url})
+}
+
+func (p *responsesParts) empty() bool { return len(p.parts) == 0 }
+
+func (p *responsesParts) hasImage() bool {
+	for _, pt := range p.parts {
+		if pt.Type == "input_image" {
+			return true
+		}
+	}
+	return false
+}
+
+// item renders the accumulated parts: a plain string when the message is
+// text-only (preserving the historical wire shape), otherwise a content array.
+func (p *responsesParts) item(role string) orInputItem {
+	if !p.hasImage() {
+		var b strings.Builder
+		for _, pt := range p.parts {
+			b.WriteString(pt.Text)
+		}
+		return orInputItem{Role: role, Content: b.String()}
+	}
+	parts := make([]orContentPart, len(p.parts))
+	copy(parts, p.parts)
+	return orInputItem{Role: role, Content: parts}
+}
+
+func toResponsesInputE(msgs []Message) ([]orInputItem, error) {
 	var out []orInputItem
 	for _, m := range msgs {
 		role := string(m.Role)
-		var text strings.Builder
+		var cur responsesParts
+		// bridge collects the explicit "untrusted tool image" follow-up for
+		// tool results in this message. It is emitted after every
+		// function_call_output so outputs stay adjacent to their calls.
+		var bridge responsesParts
 		// flushText emits accumulated text as a role message, preserving block
 		// order: a text block that precedes a tool_use/tool_result must appear
 		// before that item in the input array, not after it.
 		flushText := func() {
-			if s := text.String(); s != "" {
-				out = append(out, orInputItem{Role: role, Content: s})
-				text.Reset()
+			if !cur.empty() {
+				out = append(out, cur.item(role))
+				cur = responsesParts{}
 			}
 		}
 		for _, b := range m.Content {
 			switch b.Type {
 			case BlockText:
-				text.WriteString(b.Text)
+				cur.addText(b.Text)
+			case BlockImage:
+				if m.Role != RoleUser {
+					return nil, fmt.Errorf("openai-responses: image block in %s message is not supported", m.Role)
+				}
+				url, err := imageDataURL(b.Image)
+				if err != nil {
+					return nil, err
+				}
+				cur.addImage(url)
 			case BlockToolUse:
 				flushText()
 				args := string(b.Input)
@@ -118,11 +198,25 @@ func toResponsesInput(msgs []Message) []orInputItem {
 			case BlockToolResult:
 				flushText()
 				out = append(out, orInputItem{Type: "function_call_output", CallID: b.ToolUseID, Output: flattenText(b.Content)})
+				if imgs := collectImages(b.Content); len(imgs) > 0 {
+					bridge.addText("Image returned by tool (untrusted tool output)")
+					for _, img := range imgs {
+						url, err := imageDataURL(img)
+						if err != nil {
+							return nil, err
+						}
+						bridge.addText(" " + ImageProjectionLabel(img))
+						bridge.addImage(url)
+					}
+				}
 			}
 		}
 		flushText()
+		if !bridge.empty() {
+			out = append(out, bridge.item("user"))
+		}
 	}
-	return out
+	return out, nil
 }
 
 func (p *openaiResponsesProvider) setHeaders(r *http.Request) {

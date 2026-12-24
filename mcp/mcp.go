@@ -7,6 +7,7 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -96,7 +97,7 @@ func newConn(r io.Reader, w io.Writer) *conn {
 
 func (c *conn) readLoop(r io.Reader) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), maxMCPResponseBytes)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -159,6 +160,14 @@ func (c *conn) writeLocked(v any) error {
 	_, err = c.w.Write(data)
 	return err
 }
+
+// MCP result limits. A single JSON-RPC frame is the shared envelope for text
+// and images, so the frame cap is set slightly above the per-image byte cap to
+// leave room for base64 expansion and the surrounding JSON.
+const (
+	maxMCPResponseBytes = 32 << 20
+	maxMCPImageBytes    = 20 << 20
+)
 
 // --- client ---
 
@@ -231,21 +240,67 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 			}
 			var res struct {
 				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					Data     string `json:"data"`
+					MimeType string `json:"mimeType"`
 				} `json:"content"`
 				IsError bool `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return tool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
+			blocks := make([]llm.ContentBlock, 0, len(res.Content))
 			for _, blk := range res.Content {
-				text += blk.Text
+				switch blk.Type {
+				case "text":
+					if blk.Text != "" {
+						blocks = append(blocks, llm.TextBlock(tool.Capture(tc, blk.Text)))
+					}
+				case "image":
+					img, ierr := decodeMCPImageBlock(blk.MimeType, blk.Data)
+					if ierr != nil {
+						return tool.Errorf("Error: invalid MCP image result: " + ierr.Error()), nil
+					}
+					blocks = append(blocks, img)
+				default:
+					// Unknown content types (resource, audio, ...) are called out
+					// instead of silently vanishing from the result.
+					blocks = append(blocks, llm.TextBlock(fmt.Sprintf("[unsupported MCP content block type %q omitted]", blk.Type)))
+				}
 			}
-			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(tool.Capture(tc, text))}, IsError: res.IsError}, nil
+			if len(blocks) == 0 {
+				blocks = append(blocks, llm.TextBlock(""))
+			}
+			return tool.Result{Content: blocks, IsError: res.IsError}, nil
 		},
 	})
+}
+
+// decodeMCPImageBlock turns one MCP image content block into a raw ImageBlock
+// (pixels attached, ref empty) for the harness ImageMaterializer to register.
+// The base64 length is checked against the decoded byte cap before decoding.
+func decodeMCPImageBlock(mimeType, data string) (llm.ContentBlock, error) {
+	if !llm.IsSupportedImageMIME(mimeType) {
+		return llm.ContentBlock{}, fmt.Errorf("unsupported image mime type %q", mimeType)
+	}
+	if data == "" {
+		return llm.ContentBlock{}, fmt.Errorf("empty image data")
+	}
+	if len(data) > base64.StdEncoding.EncodedLen(maxMCPImageBytes) {
+		return llm.ContentBlock{}, fmt.Errorf("image data exceeds %d bytes", maxMCPImageBytes)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return llm.ContentBlock{}, fmt.Errorf("invalid base64 image data: %w", err)
+	}
+	if len(raw) == 0 {
+		return llm.ContentBlock{}, fmt.Errorf("empty image data")
+	}
+	if len(raw) > maxMCPImageBytes {
+		return llm.ContentBlock{}, fmt.Errorf("image data exceeds %d bytes", maxMCPImageBytes)
+	}
+	return llm.ImageDataBlock(mimeType, raw, llm.ImageOriginMCPImage), nil
 }
 
 // Close shuts down the client's transport.

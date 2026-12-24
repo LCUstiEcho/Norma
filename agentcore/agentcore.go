@@ -8,6 +8,7 @@ package agentcore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"net"
 	"net/http"
@@ -184,6 +185,11 @@ type Options struct {
 	// size fed to the model (0 = default 30000).
 	ToolOutputDir      string
 	MaxToolOutputChars int
+
+	// ImageMaterializer registers raw images returned by tools and returns
+	// canonical reference blocks (see harness.ImageMaterializer). Nil means
+	// tools may not return raw images: such a result becomes an explicit error.
+	ImageMaterializer harness.ImageMaterializer
 
 	// UntrustedOutputBoundary, when true, frames every text tool result as
 	// untrusted data between nonce-tagged markers before it enters the context,
@@ -487,18 +493,47 @@ type hookFirer interface {
 	FireUserPromptSubmit(context.Context, string) string
 }
 
-// Prompt appends a user message and streams the agent loop to completion. The
-// final event is KindResult; Session state is updated when the consumer reaches
-// it (FR-07.3).
+// Prompt appends a plain-text user message and streams the agent loop to
+// completion. The final event is KindResult; Session state is updated when the
+// consumer reaches it (FR-07.3). It is a convenience wrapper over
+// PromptBlocks for callers whose message is text-only.
 func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Event, error] {
+	return s.PromptBlocks(ctx, []llm.ContentBlock{llm.TextBlock(input)})
+}
+
+// PromptBlocks appends a structured user message (text and/or canonical image
+// references, in order) and streams the agent loop to completion.
+func (s *Session) PromptBlocks(ctx context.Context, blocks []llm.ContentBlock) iter.Seq2[harness.Event, error] {
+	return s.PromptMessage(ctx, llm.Message{Role: llm.RoleUser, Content: blocks})
+}
+
+// PromptMessage appends a structured user message and streams the agent loop.
+//
+// Only canonical content enters the session: image blocks must carry a Ref
+// and metadata with no pixel data (see llm.ValidateCanonicalContent).
+// Host-injected memories and UserPromptSubmit hook context are appended as
+// text at the end of the message, so images keep their position and text-only
+// callers see the same text they saw before.
+func (s *Session) PromptMessage(ctx context.Context, msg llm.Message) iter.Seq2[harness.Event, error] {
+	if msg.Role == "" {
+		msg.Role = llm.RoleUser
+	}
+	if msg.Role != llm.RoleUser {
+		return errorSeq(fmt.Errorf("agentcore: PromptMessage expects a user message, got role %q", msg.Role))
+	}
+	msg.Content = append([]llm.ContentBlock(nil), msg.Content...)
+	if err := llm.ValidateCanonicalContent(msg.Content); err != nil {
+		return errorSeq(fmt.Errorf("agentcore: invalid user message: %w", err))
+	}
+
 	// Auto-inject memories relevant to this prompt (Phase 4).
 	if s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Store != nil {
-		max := s.opts.Memory.MaxInject
-		if max <= 0 {
-			max = 3
+		maxInject := s.opts.Memory.MaxInject
+		if maxInject <= 0 {
+			maxInject = 3
 		}
-		if mems := s.opts.Memory.Store.Relevant(input, max); len(mems) > 0 {
-			input = input + "\n\n" + memory.RenderForInjection(mems, time.Now())
+		if mems := s.opts.Memory.Store.Relevant(msg.Text(), maxInject); len(mems) > 0 {
+			msg.Content = appendUserText(msg.Content, "\n\n"+memory.RenderForInjection(mems, time.Now()))
 		}
 	}
 
@@ -507,8 +542,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		if len(s.messages) == 0 {
 			hf.FireSessionStart(ctx)
 		}
-		if extra := hf.FireUserPromptSubmit(ctx, input); extra != "" {
-			input = input + "\n\n" + extra
+		if extra := hf.FireUserPromptSubmit(ctx, llm.ProjectBlocksText(msg.Content)); extra != "" {
+			msg.Content = appendUserText(msg.Content, "\n\n"+extra)
 		}
 	}
 	// Surface any background-task completions that landed since the previous turn
@@ -524,7 +559,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			}
 		}
 	}
-	userMsg := llm.UserText(input)
+	userMsg := msg
 	s.messages = append(s.messages, userMsg)
 	if s.writer != nil {
 		s.writer.RecordMessage(userMsg, llm.Usage{})
@@ -552,6 +587,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		Todos:                   s.opts.Todos,
 		ToolOutputDir:           s.opts.ToolOutputDir,
 		MaxToolOutputChars:      s.opts.MaxToolOutputChars,
+		ImageMaterializer:       s.opts.ImageMaterializer,
 		UntrustedOutputBoundary: s.opts.UntrustedOutputBoundary,
 		Tasks:                   s.tasks,
 		BashEnv:                 s.opts.BashEnv,
@@ -585,14 +621,44 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	}
 }
 
+// errorSeq returns an iterator that yields err and stops.
+func errorSeq(err error) iter.Seq2[harness.Event, error] {
+	return func(yield func(harness.Event, error) bool) { yield(harness.Event{}, err) }
+}
+
+// appendUserText appends host-injected text to a user content list. It merges
+// into a trailing text block so text-only messages stay a single block.
+func appendUserText(blocks []llm.ContentBlock, extra string) []llm.ContentBlock {
+	if extra == "" {
+		return blocks
+	}
+	out := append([]llm.ContentBlock(nil), blocks...)
+	if n := len(out); n > 0 && out[n-1].Type == llm.BlockText {
+		out[n-1].Text += extra
+		return out
+	}
+	return append(out, llm.TextBlock(extra))
+}
+
 // Run is a one-shot convenience: it creates a Session, runs a single prompt to
 // completion, and returns the assistant's final text (FR-07.4).
 func Run(ctx context.Context, opts Options, input string) (string, error) {
+	return RunBlocks(ctx, opts, []llm.ContentBlock{llm.TextBlock(input)})
+}
+
+// RunBlocks is Run for a structured user message (text and/or canonical image
+// references).
+func RunBlocks(ctx context.Context, opts Options, blocks []llm.ContentBlock) (string, error) {
+	return RunMessage(ctx, opts, llm.Message{Role: llm.RoleUser, Content: blocks})
+}
+
+// RunMessage is Run for a complete structured user message.
+func RunMessage(ctx context.Context, opts Options, msg llm.Message) (string, error) {
 	s := NewSession(opts)
 	defer s.Close()
 	var text string
 	var rerr error
-	for ev, err := range s.Prompt(ctx, input) {
+	for ev, err := range s.PromptMessage(ctx, msg) {
 		if err != nil {
 			return "", err
 		}

@@ -131,6 +131,15 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 	if err != nil {
 		res = tool.Errorf("Error: " + err.Error())
 	}
+	// Image registration happens before anything can observe or retain the
+	// result: raw pixels coming back from a tool are materialized into
+	// canonical reference blocks, or the whole result becomes an explicit
+	// error. capOutput below only touches text blocks.
+	if content, merr := l.materializeImages(tc, res.Content); merr != nil {
+		res = tool.Errorf("Error: image result rejected: " + merr.Error())
+	} else {
+		res.Content = content
+	}
 	// Global output cap at the single post-tool choke point: EVERY tool —
 	// built-in, MCP, custom, host — is bounded here regardless of whether it
 	// remembered to Capture itself, so no tool can overflow the context window
@@ -149,6 +158,47 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		content = []llm.ContentBlock{llm.TextBlock("(no output)")}
 	}
 	return llm.ContentBlock{Type: llm.BlockToolResult, ToolUseID: use.ID, Content: content, IsError: res.IsError}, res.Extra
+}
+
+// hasRawImage reports whether any block carries an image that has not been
+// registered: pixel data attached, no ref, or no metadata at all.
+func hasRawImage(blocks []llm.ContentBlock) bool {
+	for _, b := range blocks {
+		switch b.Type {
+		case llm.BlockImage:
+			if b.Image == nil || b.Image.Ref == "" || len(b.Image.Data) > 0 {
+				return true
+			}
+		case llm.BlockToolResult:
+			if hasRawImage(b.Content) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// materializeImages enforces the canonical image contract on a tool result:
+// canonical images pass through untouched, raw ones require the configured
+// materializer, and the materializer's output must itself be canonical.
+func (l *loop) materializeImages(tc *tool.ToolContext, blocks []llm.ContentBlock) ([]llm.ContentBlock, error) {
+	if !llm.HasImage(blocks) {
+		return blocks, nil
+	}
+	if hasRawImage(blocks) {
+		if l.in.ImageMaterializer == nil {
+			return nil, fmt.Errorf("tool returned an image but no ImageMaterializer is configured")
+		}
+		var err error
+		blocks, err = l.in.ImageMaterializer(l.ctx, blocks, tc)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := llm.ValidateCanonicalContent(blocks); err != nil {
+		return nil, err
+	}
+	return blocks, nil
 }
 
 // capOutput runs every text block of a tool result through the idempotent

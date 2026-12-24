@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +22,7 @@ type anthropicSystemBlock struct {
 type anthropicReq struct {
 	Model         string                 `json:"model"`
 	System        []anthropicSystemBlock `json:"system,omitempty"`
-	Messages      []Message              `json:"messages"`
+	Messages      []anthropicMessage     `json:"messages"`
 	Tools         []anthropicTool        `json:"tools,omitempty"`
 	MaxTokens     int                    `json:"max_tokens"`
 	Temperature   *float64               `json:"temperature,omitempty"`
@@ -34,6 +35,117 @@ type anthropicReq struct {
 	// system-prompt breakpoint from buildAnthropicSystem takes another.
 	CacheControl map[string]any `json:"cache_control,omitempty"`
 	Stream       bool           `json:"stream"`
+}
+
+// anthropicMessage / anthropicBlock are the Anthropic Messages wire shapes.
+// Canonical ContentBlock values are converted explicitly at the boundary so a
+// BlockImage becomes a native {"type":"image","source":...} block instead of
+// leaking the internal struct shape (and base64 never lives in canonical JSON).
+type anthropicMessage struct {
+	Role    Role             `json:"role"`
+	Content []anthropicBlock `json:"content"`
+}
+
+type anthropicBlock struct {
+	Type BlockType `json:"type"`
+
+	Text string `json:"text,omitempty"`
+
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+
+	Data string `json:"data,omitempty"`
+
+	ID    string          `json:"id,omitempty"`
+	Name  string          `json:"name,omitempty"`
+	Input json.RawMessage `json:"input,omitempty"`
+
+	ToolUseID string           `json:"tool_use_id,omitempty"`
+	Content   []anthropicBlock `json:"content,omitempty"`
+	IsError   bool             `json:"is_error,omitempty"`
+
+	Source *anthropicImageSource `json:"source,omitempty"`
+}
+
+type anthropicImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
+// MarshalJSON keeps the "thinking" key on thinking blocks even when empty,
+// mirroring ContentBlock.MarshalJSON (Anthropic rejects a missing key on replay
+// of display-omitted thinking).
+func (b anthropicBlock) MarshalJSON() ([]byte, error) {
+	if b.Type == BlockThinking {
+		return json.Marshal(struct {
+			Type      BlockType `json:"type"`
+			Thinking  string    `json:"thinking"`
+			Signature string    `json:"signature,omitempty"`
+		}{b.Type, b.Thinking, b.Signature})
+	}
+	type plain anthropicBlock
+	return json.Marshal(plain(b))
+}
+
+// toAnthropicMessages converts canonical history to the Anthropic wire. It
+// fails loudly on an image whose request copy was not hydrated or whose MIME
+// type/origin is outside the allowlists.
+func toAnthropicMessages(msgs []Message) ([]anthropicMessage, error) {
+	out := make([]anthropicMessage, 0, len(msgs))
+	for _, m := range msgs {
+		blocks, err := toAnthropicBlocks(m.Content)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, anthropicMessage{Role: m.Role, Content: blocks})
+	}
+	return out, nil
+}
+
+func toAnthropicBlocks(blocks []ContentBlock) ([]anthropicBlock, error) {
+	out := make([]anthropicBlock, 0, len(blocks))
+	for _, b := range blocks {
+		switch b.Type {
+		case BlockImage:
+			if err := validateImageForWire(b.Image); err != nil {
+				return nil, err
+			}
+			out = append(out, anthropicBlock{Type: BlockImage, Source: &anthropicImageSource{
+				Type:      "base64",
+				MediaType: b.Image.MIMEType,
+				Data:      base64.StdEncoding.EncodeToString(b.Image.Data),
+			}})
+		case BlockToolResult:
+			nested, err := toAnthropicBlocks(b.Content)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, anthropicBlock{Type: BlockToolResult, ToolUseID: b.ToolUseID, Content: nested, IsError: b.IsError})
+		case BlockText:
+			out = append(out, anthropicBlock{Type: BlockText, Text: b.Text})
+		case BlockThinking:
+			out = append(out, anthropicBlock{Type: BlockThinking, Thinking: b.Thinking, Signature: b.Signature})
+		case BlockRedactedThinking:
+			out = append(out, anthropicBlock{Type: BlockRedactedThinking, Data: b.Data})
+		case BlockToolUse:
+			out = append(out, anthropicBlock{Type: BlockToolUse, ID: b.ID, Name: b.Name, Input: b.Input})
+		default:
+			// Unknown host block types keep the historical passthrough shape.
+			// Round-tripping through JSON also drops fields the Anthropic wire
+			// does not define (e.g. Gemini's thought_signature).
+			raw, err := json.Marshal(b)
+			if err != nil {
+				return nil, err
+			}
+			var wb anthropicBlock
+			if err := json.Unmarshal(raw, &wb); err != nil {
+				return nil, err
+			}
+			out = append(out, wb)
+		}
+	}
+	return out, nil
 }
 
 // anthropicThinking is the "thinking":{"type":"enabled"|"disabled"} switch.
@@ -68,9 +180,13 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 		thinkingType = req.Thinking
 		thinkingEnabled = req.Thinking == "enabled"
 	}
+	msgs, err := toAnthropicMessages(mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)))
+	if err != nil {
+		return nil, err
+	}
 	body := anthropicReq{
 		Model:         p.cfg.Model,
-		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
+		Messages:      msgs,
 		MaxTokens:     maxTok,
 		Temperature:   req.Temperature,
 		StopSequences: req.Stop,
@@ -395,13 +511,13 @@ func (u anthropicUsage) norm() Usage {
 // replayed.)
 //
 // It also clears ContentBlock.ThoughtSignature, which belongs to Gemini's
-// OpenAI-compatible endpoint. anthropicReq.Messages is []Message, so
-// ContentBlock is marshaled straight onto the Anthropic wire and any populated
-// field becomes a key inside a tool_use block — Anthropic answers an unknown key
-// with "Extra inputs are not permitted". That history is reachable: transcripts
-// persist llm.Message verbatim, so a session recorded against Gemini and then
-// resumed (or summarized, or handed to a subagent) with an Anthropic provider
-// would fail on every turn.
+// OpenAI-compatible endpoint. The explicit wire conversion (toAnthropicBlocks)
+// has no thought_signature field, so the value cannot leak into a tool_use
+// block — Anthropic answers an unknown key with "Extra inputs are not
+// permitted". Clearing it here keeps the normalized history clean as well.
+// That history is reachable: transcripts persist llm.Message verbatim, so a
+// session recorded against Gemini and then resumed (or summarized, or handed
+// to a subagent) with an Anthropic provider would otherwise carry the field in.
 func filterThinkingBlocks(msgs []Message, thinkingEnabled bool) []Message {
 	out := make([]Message, 0, len(msgs))
 	for _, m := range msgs {

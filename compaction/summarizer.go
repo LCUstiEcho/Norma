@@ -34,6 +34,10 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 	}
 	return func(ctx context.Context, msgs []llm.Message) (string, error) {
 		work := pairForReplay(msgs)
+		// The summarizer never receives pixels: every image block is replaced
+		// by its stable reference placeholder before the request is built, so
+		// a summary can mention the image by ref without transmitting base64.
+		work = llm.ReplaceImagesWithPlaceholders(work)
 		var lastErr error
 		for attempt := 0; attempt <= maxPTLRetries; attempt++ {
 			raw, err := streamSummary(ctx, p, maxOut, work, nonStreaming)

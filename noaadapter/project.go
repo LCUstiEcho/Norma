@@ -116,6 +116,18 @@ func projectBlock(role llm.Role, b llm.ContentBlock, toolNames map[string]string
 			Text: StripRefTag(flattenToolResult(b.Content)),
 		}, true
 
+	case llm.BlockImage:
+		// Images project as their stable reference label: noa needs a text
+		// body to reason about size and identity, and the label is the same
+		// code-generated projection text-only consumers see. The pixels stay
+		// out of the flat model; reassembly restores the original block by
+		// origin, or leaves the label if the pipeline rewrote it.
+		r := noa.RoleAssistant
+		if role == llm.RoleUser {
+			r = noa.RoleUser
+		}
+		return noa.CoreMessage{Role: r, ContentType: noa.CTText, Text: llm.ImageProjectionLabel(b.Image)}, true
+
 	default:
 		// compact_boundary and anything else the host may add: not content.
 		return noa.CoreMessage{}, false
@@ -126,11 +138,50 @@ func projectBlock(role llm.Role, b llm.ContentBlock, toolNames map[string]string
 func flattenToolResult(blocks []llm.ContentBlock) string {
 	var parts []string
 	for _, b := range blocks {
-		if b.Type == llm.BlockText && b.Text != "" {
-			parts = append(parts, b.Text)
+		switch b.Type {
+		case llm.BlockText:
+			if b.Text != "" {
+				parts = append(parts, b.Text)
+			}
+		case llm.BlockImage:
+			parts = append(parts, llm.ImageProjectionLabel(b.Image))
+		case llm.BlockToolResult:
+			if inner := flattenToolResult(b.Content); inner != "" {
+				parts = append(parts, inner)
+			}
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// blockImages returns the image blocks of a block list (including images
+// nested inside tool results) in encounter order.
+func blockImages(blocks []llm.ContentBlock) []llm.ContentBlock {
+	var out []llm.ContentBlock
+	for _, b := range blocks {
+		switch b.Type {
+		case llm.BlockImage:
+			out = append(out, b)
+		case llm.BlockToolResult:
+			out = append(out, blockImages(b.Content)...)
+		}
+	}
+	return out
+}
+
+// hasImageBlock reports whether the list carries at least one image.
+func hasImageBlock(blocks []llm.ContentBlock) bool {
+	for _, b := range blocks {
+		switch b.Type {
+		case llm.BlockImage:
+			return true
+		case llm.BlockToolResult:
+			if hasImageBlock(b.Content) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ReassembleOptions controls how cores are rebuilt into host messages.
@@ -262,8 +313,22 @@ func rebuildBlock(b llm.ContentBlock, c noa.CoreMessage, sc *Sidecar, opts Reass
 		if opts.Tag {
 			body = tagged(body, c, opts)
 		}
-		b.Content = []llm.ContentBlock{llm.TextBlock(body)}
+		// The flattened body already carries each image's projection label;
+		// re-attaching the original image blocks keeps the actual picture in
+		// the request (label first, then image) whenever the core survived.
+		content := []llm.ContentBlock{llm.TextBlock(body)}
+		content = append(content, blockImages(b.Content)...)
+		b.Content = content
 		b.IsError = sc.ToolResultIsError[c.ID]
+
+	case llm.BlockImage:
+		// Untouched core → restore the original canonical reference block.
+		// A rewritten body (e.g. a pipeline placeholder) replaces the image
+		// textually; never resurrect pixels in that case.
+		if b.Image != nil && c.Text == llm.ImageProjectionLabel(b.Image) {
+			return b
+		}
+		return llm.TextBlock(c.Text)
 	}
 	return b
 }
@@ -305,10 +370,10 @@ func dropEmpty(msgs []llm.Message) []llm.Message {
 		if len(m.Content) == 0 {
 			continue
 		}
-		if m.Role == llm.RoleAssistant && m.Text() == "" && len(m.ToolUses()) == 0 {
+		if m.Role == llm.RoleAssistant && m.Text() == "" && len(m.ToolUses()) == 0 && !hasImageBlock(m.Content) {
 			hasThinking := false
 			for _, b := range m.Content {
-				if b.Type == llm.BlockThinking {
+				if b.Type == llm.BlockThinking || b.Type == llm.BlockRedactedThinking {
 					hasThinking = true
 					break
 				}

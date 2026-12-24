@@ -15,6 +15,13 @@ import (
 	"github.com/Autumn-27/norma/tool"
 )
 
+// ImageMaterializer turns a tool's content blocks — containing at least one
+// raw image (pixel data attached or no Ref) — into canonical blocks whose
+// images carry only a registered Ref and metadata. The host owns validation,
+// normalization and persistence; the returned blocks are re-validated by the
+// harness before they enter the tool result.
+type ImageMaterializer func(ctx context.Context, blocks []llm.ContentBlock, tc *tool.ToolContext) ([]llm.ContentBlock, error)
+
 // QueryInput is a fully-resolved request to run the loop.
 type QueryInput struct {
 	Provider        llm.Provider
@@ -51,6 +58,13 @@ type QueryInput struct {
 	// per-tool output budget (head size; 0 = default 30000). See tool.Capture.
 	ToolOutputDir      string
 	MaxToolOutputChars int
+	// ImageMaterializer registers raw images produced by tools (a BlockImage
+	// carrying pixel data or no ref) and returns canonical reference blocks.
+	// It is the host's single image-registration point: policy and storage
+	// belong there, not in the SDK. When a tool returns a raw image and the
+	// materializer is nil or fails, the tool result becomes an explicit error:
+	// an unregistered image never reaches the model or the transcript.
+	ImageMaterializer ImageMaterializer
 	// UntrustedOutputBoundary, when set, frames every text tool result as
 	// untrusted data between nonce-tagged markers, holds back a fixed reserve
 	// from the output cap for the framing, and appends one fixed note to System

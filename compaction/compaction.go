@@ -144,15 +144,24 @@ func EstimateTokens(msgs []llm.Message) int {
 	return chars / 4
 }
 
-// blockChars is the per-block character footprint. A Norma ContentBlock has no
-// image/document type; if one is added, its fixed 2000-token cost (claude-code
-// IMAGE_MAX_TOKEN_SIZE) would be added here.
+// imageBlockTokenEstimate is the conservative fixed token cost charged for one
+// image block. It matches the design's first-cut 4096 tokens/image figure:
+// providers meter images by resolution and count them separately from text, so
+// a flat charge keeps compaction from ignoring them entirely.
+const imageBlockTokenEstimate = 4096
+
+// blockChars is the per-block character footprint (EstimateTokens divides by
+// 4). Image blocks carry a flat token cost instead of a byte length: their
+// pixels never live in canonical history and must never be measured from
+// in-memory payloads.
 func blockChars(b llm.ContentBlock) int {
 	switch b.Type {
 	case llm.BlockText:
 		return len(b.Text)
 	case llm.BlockThinking:
 		return len(b.Thinking)
+	case llm.BlockImage:
+		return imageBlockTokenEstimate * 4
 	case llm.BlockToolUse:
 		return len(b.Name) + len(b.Input)
 	case llm.BlockToolResult:
@@ -272,7 +281,12 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 				if nc == nil {
 					nc = append([]llm.ContentBlock(nil), out[i].Content...)
 				}
-				nc[j].Content = []llm.ContentBlock{llm.TextBlock(microClearedMessage)}
+				// Old compactable results are cleared, but any image reference
+				// inside them is kept as an explicit placeholder so the model
+				// can still tell an image was there and reload it by ref.
+				cleared := []llm.ContentBlock{llm.TextBlock(microClearedMessage)}
+				cleared = append(cleared, llm.ImageRefPlaceholders(b.Content)...)
+				nc[j].Content = cleared
 				changed = true
 			}
 		}
@@ -287,7 +301,7 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 }
 
 func isCleared(blocks []llm.ContentBlock) bool {
-	return len(blocks) == 1 && blocks[0].Type == llm.BlockText && blocks[0].Text == microClearedMessage
+	return len(blocks) > 0 && blocks[0].Type == llm.BlockText && blocks[0].Text == microClearedMessage
 }
 
 // --- AutoCompact: non-destructive boundary + summary ---

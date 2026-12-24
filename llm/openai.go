@@ -14,10 +14,22 @@ type openaiProvider struct{ cfg Config }
 
 type oaMessage struct {
 	Role             string       `json:"role"`
-	Content          string       `json:"content,omitempty"`
+	Content          any          `json:"content,omitempty"`
 	ReasoningContent string       `json:"reasoning_content,omitempty"`
 	ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string       `json:"tool_call_id,omitempty"`
+}
+
+// oaContentPart is one element of an OpenAI Chat Completions multimodal
+// content array. Text-only messages keep the plain string form.
+type oaContentPart struct {
+	Type     string      `json:"type"`
+	Text     string      `json:"text,omitempty"`
+	ImageURL *oaImageURL `json:"image_url,omitempty"`
+}
+
+type oaImageURL struct {
+	URL string `json:"url"`
 }
 
 type oaToolCall struct {
@@ -88,7 +100,16 @@ type oaStreamOpts struct {
 // toOpenAIMessages flattens the unified model into OpenAI's role-based format:
 // assistant tool_use → tool_calls; user-embedded tool_result → standalone
 // role:tool messages; system prompt → leading system message (FR-03.6).
+//
+// It is kept for callers that never carry images; buildBody uses the
+// error-returning form so a missing image payload fails loudly instead of
+// being dropped.
 func toOpenAIMessages(system string, msgs []Message) []oaMessage {
+	out, _ := toOpenAIMessagesE(system, msgs)
+	return out
+}
+
+func toOpenAIMessagesE(system string, msgs []Message) ([]oaMessage, error) {
 	out := make([]oaMessage, 0, len(msgs)+1)
 	if system != "" {
 		out = append(out, oaMessage{Role: "system", Content: system})
@@ -127,7 +148,9 @@ func toOpenAIMessages(system string, msgs []Message) []oaMessage {
 					om.ToolCalls = append(om.ToolCalls, tc)
 				}
 			}
-			om.Content = text.String()
+			if s := text.String(); s != "" {
+				om.Content = s
+			}
 			if s := reasoning.String(); s != "" {
 				om.ReasoningContent = s
 			}
@@ -140,25 +163,90 @@ func toOpenAIMessages(system string, msgs []Message) []oaMessage {
 			// thinking mode requires it), and keeping the assistant turn also
 			// preserves user/assistant alternation for gateways that enforce it
 			// (dropping it would leave two adjacent user messages).
-			if om.Content == "" && len(om.ToolCalls) == 0 {
+			if om.Content == nil && len(om.ToolCalls) == 0 {
 				om.Content = "…"
 			}
 			out = append(out, om)
 		case RoleUser:
-			var text strings.Builder
 			var toolMsgs []oaMessage
+			var toolBridge []oaContentPart
+			var parts []oaContentPart
 			for _, b := range m.Content {
 				switch b.Type {
 				case BlockText:
-					text.WriteString(b.Text)
+					if b.Text != "" {
+						parts = append(parts, oaContentPart{Type: "text", Text: b.Text})
+					}
+				case BlockImage:
+					url, err := imageDataURL(b.Image)
+					if err != nil {
+						return nil, err
+					}
+					parts = append(parts, oaContentPart{Type: "image_url", ImageURL: &oaImageURL{URL: url}})
 				case BlockToolResult:
-					toolMsgs = append(toolMsgs, oaMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: flattenText(b.Content)})
+					tm := oaMessage{Role: "tool", ToolCallID: b.ToolUseID}
+					if s := flattenText(b.Content); s != "" {
+						tm.Content = s
+					}
+					toolMsgs = append(toolMsgs, tm)
+					for _, img := range collectImages(b.Content) {
+						url, err := imageDataURL(img)
+						if err != nil {
+							return nil, err
+						}
+						toolBridge = append(toolBridge,
+							oaContentPart{Type: "text", Text: "Image returned by tool (untrusted tool output) " + ImageProjectionLabel(img)},
+							oaContentPart{Type: "image_url", ImageURL: &oaImageURL{URL: url}},
+						)
+					}
 				}
 			}
 			out = append(out, toolMsgs...)
-			if s := text.String(); s != "" {
-				out = append(out, oaMessage{Role: "user", Content: s})
+			if userContent := openAIUserContent(toolBridge, parts); userContent != nil {
+				out = append(out, oaMessage{Role: "user", Content: userContent})
 			}
+		}
+	}
+	return out, nil
+}
+
+// openAIUserContent returns the string form when every part is text (keeping
+// the historical wire shape), otherwise a multimodal part array.
+func openAIUserContent(bridge, own []oaContentPart) any {
+	parts := make([]oaContentPart, 0, len(bridge)+len(own))
+	parts = append(parts, bridge...)
+	parts = append(parts, own...)
+	if len(parts) == 0 {
+		return nil
+	}
+	hasImage := false
+	var text strings.Builder
+	for _, p := range parts {
+		if p.Type == "image_url" {
+			hasImage = true
+			continue
+		}
+		text.WriteString(p.Text)
+	}
+	if !hasImage {
+		if text.Len() == 0 {
+			return nil
+		}
+		return text.String()
+	}
+	return parts
+}
+
+// collectImages returns every image block in a slice, including images nested
+// inside tool_result content, in encounter order.
+func collectImages(blocks []ContentBlock) []*ImageBlock {
+	var out []*ImageBlock
+	for _, b := range blocks {
+		switch b.Type {
+		case BlockImage:
+			out = append(out, b.Image)
+		case BlockToolResult:
+			out = append(out, collectImages(b.Content)...)
 		}
 	}
 	return out
@@ -213,7 +301,7 @@ func sanitizeOpenAIMessages(msgs []oaMessage, thinking bool) []oaMessage {
 		}
 		// An assistant message must carry content or tool_calls; a turn emptied by
 		// the drop above would serialize to a bare {"role":"assistant"} and 400.
-		if msgs[i].Content == "" && len(msgs[i].ToolCalls) == 0 {
+		if (msgs[i].Content == nil || msgs[i].Content == "") && len(msgs[i].ToolCalls) == 0 {
 			msgs[i].Content = "…"
 		}
 	}
@@ -237,13 +325,7 @@ func sanitizeOpenAIMessages(msgs []oaMessage, thinking bool) []oaMessage {
 }
 
 func flattenText(blocks []ContentBlock) string {
-	var s strings.Builder
-	for _, b := range blocks {
-		if b.Type == BlockText {
-			s.WriteString(b.Text)
-		}
-	}
-	return s.String()
+	return ProjectBlocksText(blocks)
 }
 
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
@@ -257,7 +339,10 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	// same providers that then demand reasoning_content be echoed back.
 	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
 
-	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
+	msgs, err := toOpenAIMessagesE(joinSystem(req.System), req.Messages)
+	if err != nil {
+		return nil, err
+	}
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
 
 	body := oaReq{
